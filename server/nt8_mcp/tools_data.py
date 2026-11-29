@@ -1,5 +1,5 @@
 """Data store tools: coverage of NinjaTrader's own db, the opt-in historical/replay
-download, and the offline .nrd -> parquet decoder.
+download, the offline .nrd -> parquet decoder and the .nrd order-book rebuild.
 
 See ../../docs/api/data.md for the HTTP contract these wrap.
 """
@@ -131,3 +131,34 @@ def nt_nrd_export(instrument_glob: str, out_dir: str, levels: list | None = None
                                   levels=tuple(levels) if levels else ("L1", "L2"), force=force)
     except (ValueError, OSError) as e:
         return {"error": str(e)}
+
+
+@mcp.tool(name="nt_nrd_book")
+def nt_nrd_book(contract: str, session_date: str, out_dir: str, step_s: int = 1, t_from: str = "",
+                t_to: str = "", replay_dir: str = "") -> dict:
+    """Rebuild the order book from NinjaTrader market-replay .nrd files, one snapshot every step_s seconds, with
+    the real resting size at every depth level — pure local Python, NinjaTrader need not be running. The base for
+    a liquidity heatmap or pull / stack studies. contract is a folder under db\replay (e.g. "ES 12-26");
+    session_date (YYYY-MM-DD) is the CME day, 18:00 New York time the evening before to 17:00; t_from / t_to
+    ("HH:MM", New York time) narrow it. Writes <out_dir>/<SYM>_<session>_book<step>s.npz (arrays t = ns UTC,
+    price / lots [n, side 0 ask 1 bid, level 0 = best]; read it with nt8_mcp.nrd_book.load, and nrd_book.grid
+    turns it into size per price). Returns {path, columns, levels, tick, fmt, seconds, bestAskBid}: bestAskBid
+    = the first, middle and last snapshot's best ask and bid. Needs numpy (and pyarrow for nrd_offline)."""
+    try:
+        from nt8_mcp import nrd_book
+    except ImportError as e:
+        return {"error": f"nt_nrd_book needs numpy and pyarrow: {e}"}
+    root = replay_dir or NT_REPLAY_DIR
+    if not os.path.isdir(root):
+        return {"error": f"no replay folder at {root}"}
+    t = time.time()
+    try:
+        d = nrd_book.book(root, contract, session_date, step_s, t_from, t_to)
+        path = nrd_book.save(d, os.path.join(out_dir, f"{contract.split()[0]}_{d['session']}_book{step_s}s.npz"))
+    except (ValueError, OSError) as e:
+        return {"error": str(e)}
+    n = len(d["t"])
+    pick = [j for j in (0, n // 2, n - 1) if n]
+    return {"path": str(path), "columns": n, "levels": int(d["lots"].shape[2]), "tick": d["tick"], "fmt": d["fmt"],
+            "seconds": round(time.time() - t, 1),
+            "bestAskBid": [[float(d["price"][j, 0, 0]), float(d["price"][j, 1, 0])] for j in pick]}

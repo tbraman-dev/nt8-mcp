@@ -58,7 +58,7 @@ Needs Windows, NinjaTrader 8 (a free Simulator install is enough) and Python 3.1
                  |  MCP
                  v
 +----------------------------------------------------------+
-|  nt8-mcp  (Python MCP server: 96 tools + the nt8 CLI)    |
+|  nt8-mcp  (Python MCP server: 97 tools + the nt8 CLI)    |
 +----------------------------------------------------------+
                  |  HTTP on localhost:7891
                  v
@@ -419,6 +419,7 @@ compile.
 | `nt_data_coverage(instrument, kind="", from_date="", to_date="")` | Which days the local tick/minute/day/replay stores hold for an instrument, plus what NinjaTrader's bars cache holds for its contract chain (the data a backtest can use with no provider connected) |
 | `nt_data_probe(instrument, kind="minute")` | How far back the connected data provider serves this instrument, found with a few small bounded requests; it reports only days it saw bars for |
 | `nt_nrd_export(instrument_glob, out_dir, levels=["L1","L2"], force=False)` | Offline decode of `.nrd` Market Replay files to Parquet — no NinjaTrader involvement |
+| `nt_nrd_book(contract, session_date, out_dir, step_s=1, t_from="", t_to="")` | Offline order-book rebuild from `.nrd` files: the resting size at every depth level, one snapshot per step, saved as `.npz` — the base for a liquidity heatmap |
 | `nt_data_download(instrument, from_date, to_date, kinds=["replay"], types=["Last","Bid","Ask"], overwrite=False, big=False)` | Fills missing historical data (tick / minute / day, or Market Replay) from the connected data provider into NT8's own store. Ranges wider than 10 days need `big=True`. See below |
 | `nt_data_download_status(id)` | Status of one download job |
 | `nt_data_download_cancel(id)` | Cancel a queued or running download |

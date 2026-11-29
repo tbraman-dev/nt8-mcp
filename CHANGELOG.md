@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`nt_nrd_book`** (`server/nt8_mcp/nrd_book.py`, local only): rebuilds the order book from
+  Market Replay `.nrd` files, one snapshot per step (default 1 s), with the resting size at every
+  depth level, and saves it as `.npz`. `nrd_book.grid` gives size per price, `nrd_book.shade` a
+  heatmap shade. NinjaTrader need not run. Uses NinjaTrader's position ladder for both feed formats
+  (checked against the file's own best bid / ask: 98% of seconds on a real ES session).
+
 ## 1.6.0 — 2026-10-23
 
 ### Added

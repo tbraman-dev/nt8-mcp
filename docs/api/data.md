@@ -363,6 +363,27 @@ Rules that must not be "simplified away":
 `nrd_offline` is therefore imported lazily inside the tool, and a missing wheel returns
 `{"error": "nt_nrd_export needs numpy and pyarrow: …"}` instead of taking the MCP server down.
 
+## `nt_nrd_book` — the order book from `.nrd`, no NinjaTrader involved
+
+Pure local Python (`server/nt8_mcp/nrd_book.py`, on top of `nrd_offline`'s L2 decode).
+
+`nt_nrd_book(contract, session_date, out_dir, step_s=1, t_from="", t_to="", replay_dir="")` rebuilds
+the book of one CME session (18:00 New York time the evening before to 17:00; `t_from` / `t_to`
+"HH:MM" narrow it) and writes `<out_dir>/<SYM>_<session>_book<step>s.npz`: `t` (ns UTC, end of each
+step), `price` and `lots` `[n, side, level]` (side 0 = ask, 1 = bid, level 0 = best, 0 = empty).
+Returns `{path, columns, levels, tick, fmt, seconds, bestAskBid}`. In Python, `nrd_book.load(path)`
+reads it back, `nrd_book.grid(d, j0, j1)` turns it into resting size per price row (ask and bid
+apart) and `nrd_book.shade(lots)` into a 0-255 rank shade.
+
+- **Position ladder, both feed formats.** Add inserts at a position, remove deletes at a position,
+  update sets one. Newer recordings send removes with price 0 (`fmt: "level"`), but the positions
+  still shift: a book keyed by level number matched the file's own best bid / ask on 88% of
+  seconds of a real ES session, the position ladder on 98%.
+- `.nrd` files are UTC days, so one session reads two files.
+- Speed: one ES session at 1 s takes about 60-80 s (one pass in plain Python); the `.npz` is
+  2-3 MB and loads in well under a second.
+- It is the raw book only: no smoothing, and levels outside the feed's depth window are empty.
+
 ## MCP tools
 
 | Tool | Wraps |
@@ -373,3 +394,4 @@ Rules that must not be "simplified away":
 | `nt_data_download_status(id)` | `GET /data/download/{id}` |
 | `nt_data_download_cancel(id)` | `DELETE /data/download/{id}` |
 | `nt_nrd_export(instrument_glob, out_dir, levels=None, force=False, replay_dir="")` | local only |
+| `nt_nrd_book(contract, session_date, out_dir, step_s=1, t_from="", t_to="", replay_dir="")` | local only |
