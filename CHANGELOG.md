@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.7.0 — 2026-11-29
+
+Python only: the AddOn is unchanged and still reports `addonVersion` 1.6.0.
 
 ### Added
 
