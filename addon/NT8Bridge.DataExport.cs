@@ -377,13 +377,19 @@ namespace NinjaTrader.NinjaScript.AddOns
 		/// an output bar. Day bars are already session objects and are loaded in one request too.
 		/// Tuple items are queryFrom, queryEndExclusive and outputEndExclusive. The extra terminal query is
 		/// deliberate: a Monday-Friday request returns that session's prior evening, so only the next calendar
-		/// day's request exposes evening rows stamped on the inclusive `to` date. The writer still filters those
-		/// rows to the caller's exact calendar window and removes any repeated overlap prefix.</summary>
+		/// day's request exposes evening rows stamped on the inclusive `to` date. Minute values loaded in one
+		/// request pad their query end by one day for the same reason, while output still ends at endExclusive.
+		/// The writer filters those rows to the caller's exact calendar window and removes any repeated overlap prefix.</summary>
 		private static List<Tuple<DateTime, DateTime, DateTime>> Data_ExportChunks(Data_ExportJob job, DateTime endExclusive)
 		{
 			var chunks = new List<Tuple<DateTime, DateTime, DateTime>>();
 			bool daily = job.Kind == "tick" || (job.Kind == "minute" && job.Value == 1);
-			if (!daily) { chunks.Add(Tuple.Create(job.From, endExclusive, endExclusive)); return chunks; }
+			if (!daily)
+			{
+				DateTime queryEnd = job.Kind == "minute" ? endExclusive.AddDays(1) : endExclusive;
+				chunks.Add(Tuple.Create(job.From, queryEnd, endExclusive));
+				return chunks;
+			}
 			for (var d = job.From.Date; d < endExclusive; d = d.AddDays(1))
 			{
 				DateTime queryEnd = d.AddDays(1);
@@ -392,6 +398,12 @@ namespace NinjaTrader.NinjaScript.AddOns
 			}
 			chunks.Add(Tuple.Create(endExclusive, endExclusive.AddDays(1), endExclusive));
 			return chunks;
+		}
+
+		private static string Data_ExportCurrentDate(Data_ExportJob job, DateTime chunkStart)
+		{
+			DateTime shown = chunkStart.Date > job.To.Date ? job.To.Date : chunkStart.Date;
+			return shown.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
 		}
 
 		/// <summary>One repository-only Bars.GetBars request, written as it answers. The same 16-argument public
@@ -542,7 +554,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 						foreach (var chunk in Data_ExportChunks(job, endExclusive))
 						{
 							if (job.Cancel || !running) break;
-							job.Current = chunk.Item1.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+							job.Current = Data_ExportCurrentDate(job, chunk.Item1);
 							string loadError;
 							if (!Data_ExportLoad(job, bp, th, chunk.Item1, chunk.Item2, chunk.Item3, output, out loadError))
 								throw new Exception("chunk " + job.Current + ": " + loadError);

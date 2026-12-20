@@ -378,8 +378,10 @@ request and other kinds at 3650 days. Split wider requests. `tick:1` and `minute
 calendar day so memory stays bounded. Other minute values and day bars use one request because
 splitting their input window can change bar boundaries. NinjaTrader files the Sunday-evening open
 under the Monday session. The day-chunked exporter removes that repeated overlap and makes one extra
-terminal repository query, so rows stay ordered, each Sunday evening appears once, and evening rows
-stamped on the inclusive `to` date are included without emitting rows after it.
+terminal repository query. A one-request minute export pads its repository query by one calendar day
+for the same reason, while its output still stops at the inclusive `to` date. Rows stay ordered, each
+Sunday evening appears once, and evening rows stamped on the inclusive `to` date are included without
+emitting rows after it.
 
 The final file name embeds the export id and UTC queue timestamp and is never overwritten. Rows are written to
 `<name>.partial` first and committed by rename. The provenance sidecar uses the same partial-then-rename rule.

@@ -14,7 +14,8 @@
   versions. Bar times are exactly what NinjaTrader's loaded Bars series returns. No timezone
   conversion is applied. `tick:1` and `minute:1` are day-chunked to bound memory. Overnight session
   overlaps are filtered exactly once and a terminal chunk preserves evening rows stamped on the inclusive
-  end date. Wider intervals use one request so bar boundaries do not change.
+  end date. Wider minute intervals use one padded request so bar boundaries do not change and terminal
+  evening rows are not dropped. Output still stops at the inclusive end date.
 
 ### Fixed
 

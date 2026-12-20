@@ -618,7 +618,8 @@ the file, never a silent download. It places no orders, touches no account and c
 `interval`: `minute:1..1440`, `tick:1` (the raw saved tick series), or `day:1`. Dates are inclusive
 `YYYYMMDD`. CSV columns are `time,open,high,low,close,volume`. JSON is one object with `bars`. Day-chunked
 exports keep overnight session rows ordered and exactly once, including evening rows stamped on the
-inclusive end date. One export runs at a time. `outDir` must be a fully qualified Windows path. Output filenames include the
+inclusive end date. One-request minute exports pad their repository query by one day for the same evening
+rows while output still stops at that date. One export runs at a time. `outDir` must be a fully qualified Windows path. Output filenames include the
 export id and UTC queue timestamp and are never overwritten. A `.partial` file is renamed only after
 completion. A running export stays `running` with `cancelRequested:true` after DELETE until its worker exits.
 Once final commit starts, DELETE returns `409`. A sidecar `<file>.provenance.json` carries rows,
