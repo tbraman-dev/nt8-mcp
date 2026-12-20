@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.8.0 — 2026-12-20
+
+### Added
+
+- **`nt_data_export` / `POST /data/export`** (`addon/NT8Bridge.DataExport.cs`): exports bars already
+  saved in NinjaTrader's repository/cache to CSV or JSON. One job runs at a time. `interval` accepts
+  `minute:1..1440`, `tick:1` and `day:1`; dates are inclusive. The loader deliberately passes
+  `LookupPolicies.Repository` without `Provider`, so a missing day never becomes a silent historical
+  download. The export places no orders, touches no account and changes no chart. Files are streamed
+  through a `.partial` sibling, include the export id and queue timestamp and are never overwritten. Each completed
+  export writes a provenance sidecar with rows, bytes, sha256, first/last bar time, machine and
+  versions. Bar times are exactly what NinjaTrader's loaded Bars series returns. No timezone
+  conversion is applied. `tick:1` and `minute:1` are day-chunked to bound memory. Wider intervals
+  use one request so bar boundaries do not change.
+
+### Fixed
+
+- **`POST /data/download` store verification used NinjaTrader's resolved symbol** (`NQH7`) instead of the
+  requested contract folder (`NQ 03-27`). Downloads could write the correct `.ncd` files and still be reported
+  as failed, then be downloaded again because skip detection looked in the wrong folder. The job now preserves
+  the requested name for store verification and reports the resolved symbol separately as
+  `instrumentResolved`.
+
+
 ## 1.7.0 — 2026-11-29
 
 Python only: the AddOn is unchanged and still reports `addonVersion` 1.6.0.

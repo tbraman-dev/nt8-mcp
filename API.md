@@ -18,7 +18,7 @@ control (`indicator/add`, `indicator/remove`, `series`, `scroll` — no arming f
 touched, see [Chart control](#chart-control-module-chartcontrol-addonnt8bridgechartcontrolcs)),
 the workspace operations (`workspace/switch`, `open`, `close`, `saveAs` — see
 [Workspace module](#workspace-module-addonnt8bridgeworkspacecs)),
-`compile`/`compile?reload=1`, and the opt-in, flag-gated `data/download`.
+`compile`/`compile?reload=1`, the provider-writing `data/download`, and the export-file-writing but market-data-read-only `data/export`.
 
 All responses are JSON, UTF-8. Errors: HTTP 4xx/5xx with `{"error":"message"}`.
 Times are ISO-8601 local NT8 time, `yyyy-MM-ddTHH:mm:ss`, no zone, unless a section says
@@ -53,7 +53,7 @@ method directly (`addon/NT8Bridge.cs`): it matches exactly `health`, `windows`, 
 | `NT8Bridge.Editor.cs` | `Route_Editor` | `/editor/open` |
 | `NT8Bridge.Events.cs` | `Route_Events` | `/output`, `/nt-log` |
 | `NT8Bridge.Feeds.cs` | `Route_Feeds` | `/feedhealth`, `/connections` |
-| `NT8Bridge.Data.cs` | `Route_Data` | `/data/coverage`, `/data/download[/{id}]` |
+| `NT8Bridge.Data.cs` + `NT8Bridge.DataExport.cs` | `Route_Data` | `/data/coverage`, `/data/download[/{id}]`, `/data/export[/{id}]` |
 | `NT8Bridge.Workspace.cs` | `Route_Workspace` | `/workspace`, `/strategies/running`, `/screenshot` |
 | `NT8Bridge.Playback.cs` | `Route_Playback` | `/playback` (read), `/playback/seek`, `/playback/speed`, `/playback/run[/{id}]` (opt-in, disarmed by default) |
 | `NT8Bridge.ChartControl.cs` | `Route_ChartControl` | `/chart/{id}/indicator/add`, `/chart/{id}/indicator/remove`, `/chart/{id}/series`, `/chart/{id}/scroll` |
@@ -541,7 +541,10 @@ HttpListener thread — no dispatcher hop, no `Draw.*`, no order/position/accoun
 | Method | Path | Returns |
 |---|---|---|
 | GET | `/data/coverage?instrument=ES%2012-26&kind=&from=&to=` | what is on disk, per store — pre-flight only, presence not completeness |
-| POST | `/data/download` | `202 {"id":"d1","state":"queued",...}` — **flag-gated**, below |
+| POST | `/data/download` | `202 {"id":"d1","state":"queued",...}` — writes NT8 history, below |
+| POST | `/data/export` | `202 {"id":"e1","state":"queued",...}` — saved bars to CSV/JSON, below |
+| GET | `/data/export/{id}` | the export job document |
+| DELETE | `/data/export/{id}` | `{"ok":true,"state":"cancelled"}` |
 | GET | `/data/download/{id}` | the job document |
 | DELETE | `/data/download/{id}` | `{"ok":true,"state":"cancelled"}` |
 
@@ -594,9 +597,31 @@ backtest; Saturday is skipped; **the current and any future day (computed in
 reported as `failed`, never as a silent download.
 
 `downloaded`/`skipped`/`skippedCurrent`/`failed` are four separate buckets on the job document,
-plus `anyLive`/`anyNonSim`/`flag` echoed for information. `state`:
+plus `anyLive`/`anyNonSim`/`flag` echoed for information. `instrument` is the requested contract
+name and `instrumentResolved` is NinjaTrader's resolved symbol. `state`:
 `queued`\|`running`\|`done`\|`error`\|`cancelled`\|`refused` (a live connection or exposure
 appearing mid-run stops the job at `refused`).
+
+### `POST /data/export`
+
+Exports bars already saved in NinjaTrader's repository/cache to CSV or JSON. It passes
+`LookupPolicies.Repository` only and never `Provider`, so a hole in the saved store is a hole in
+the file, never a silent download. It places no orders, touches no account and changes no chart.
+
+```json
+{"instrument":"NQ 12-26","interval":"minute:1","from":"20261021","to":"20261218",
+ "format":"csv","outDir":"C:/backtest-data","marketDataType":"Last",
+ "provenanceLabel":"owner/overlap note"}
+→ 202 {"id":"e1","state":"queued","outDir":"C:/backtest-data"}
+```
+
+`interval`: `minute:1..1440`, `tick:1` (the raw saved tick series), or `day:1`. Dates are inclusive
+`YYYYMMDD`. CSV columns are `time,open,high,low,close,volume`. JSON is one object with `bars`. One
+export runs at a time. Output filenames include the export id and queue timestamp and are never overwritten. A
+`.partial` file is renamed only after completion. A sidecar `<file>.provenance.json` carries rows,
+bytes, sha256, first/last bar time, machine, versions, the saved-only lookup policy and the caller's
+`provenanceLabel`. Bar times are written exactly as NinjaTrader's loaded `Bars` series returns. No
+timezone conversion is applied. Full contract: `docs/api/data.md`.
 
 ### `nt_nrd_export` — no NinjaTrader involved
 
@@ -607,7 +632,9 @@ commit (a 0-row result is never committed). `numpy`/`pyarrow` are optional, impo
 
 **MCP:** `nt_data_coverage(instrument, kind, from_date, to_date)`, `nt_data_download(instrument,
 from_date, to_date, kinds, types, overwrite, big)`, `nt_data_download_status(id)`,
-`nt_data_download_cancel(id)`, `nt_nrd_export(instrument_glob, out_dir, levels, force,
+`nt_data_download_cancel(id)`, `nt_data_export(instrument, from_date, to_date, interval, format,
+out_dir, market_data_type, provenance_label, wait_s)`, `nt_data_export_status(id)`,
+`nt_data_export_cancel(id)`, `nt_nrd_export(instrument_glob, out_dir, levels, force,
 replay_dir)`.
 
 ---

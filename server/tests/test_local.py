@@ -232,8 +232,13 @@ def test_nt_install_require_pushed_is_opt_in():
     with open(src, "w", encoding="utf-8") as fh:
         fh.write(PARTIAL_ADDON)
 
-    saved = (tools_local.NT_CUSTOM, tools_local.time, os.environ.get("NT8_MCP_REQUIRE_PUSHED"))
+    saved = (tools_local.NT_CUSTOM, tools_local.time, os.environ.get("NT8_MCP_REQUIRE_PUSHED"),
+             os.environ.get("GIT_CEILING_DIRECTORIES"))
     tools_local.NT_CUSTOM, tools_local.time = custom, _NO_SLEEP
+    # The temp directory can sit inside a real repo on a developer machine (for example a home-repo
+    # checkout at the home directory). Stop git climbing past the temp root so this test really means
+    # "outside git", wherever the suite runs.
+    os.environ["GIT_CEILING_DIRECTORIES"] = os.path.dirname(run)
     try:
         os.environ.pop("NT8_MCP_REQUIRE_PUSHED", None)
         assert nt8.nt_install([src])[0]["action"] == "copied"
@@ -246,6 +251,10 @@ def test_nt_install_require_pushed_is_opt_in():
             os.environ.pop("NT8_MCP_REQUIRE_PUSHED", None)
         else:
             os.environ["NT8_MCP_REQUIRE_PUSHED"] = saved[2]
+        if saved[3] is None:
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+        else:
+            os.environ["GIT_CEILING_DIRECTORIES"] = saved[3]
         exists = os.path.exists(os.path.join(custom, "AddOns", "NT8Bridge.cs"))
         shutil.rmtree(run, ignore_errors=True)
 

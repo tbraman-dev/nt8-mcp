@@ -213,3 +213,63 @@ def test_nrd_export_missing_folder_is_an_error_not_an_exception():
     result = tools_data.nt_nrd_export("ES *", os.path.join(_HERE, "_never"),
                                       replay_dir=os.path.join(_HERE, "_no_such_replay_dir"))
     assert "error" in result and "_no_such_replay_dir" in result["error"], result
+
+
+def test_export_posts_wire_shape_and_polls_to_done():
+    saved = app.POLL_S
+    app.POLL_S = 0
+    try:
+        with FakeAddon() as fake:
+            sent = {}
+            fake.register("/data/export", "POST",
+                          lambda req: (sent.update({"body": req.body}), (202, {"id": "e1", "state": "queued"}))[1])
+            fake.json("/data/export/e1", {"id": "e1", "state": "done", "path": "C:/out/NQ.csv",
+                                           "provenancePath": "C:/out/NQ.csv.provenance.json",
+                                           "rows": 2, "bytes": 91, "sha256": "abc"})
+            result = nt8.nt_data_export("NQ 12-26", "2026-10-21", "2026-12-18", interval="minute:1",
+                                        format="csv", out_dir="C:/out", provenance_label="devin actual contracts")
+    finally:
+        app.POLL_S = saved
+    import json
+    body = json.loads(sent["body"])
+    assert body == {"instrument": "NQ 12-26", "interval": "minute:1", "from": "20261021", "to": "20261218",
+                    "format": "csv", "marketDataType": "Last", "outDir": "C:/out",
+                    "provenanceLabel": "devin actual contracts"}, body
+    assert result["state"] == "done" and result["rows"] == 2 and result["sha256"] == "abc", result
+
+
+def test_export_omits_optional_out_dir_and_label():
+    with FakeAddon() as fake:
+        sent = {}
+        fake.register("/data/export", "POST",
+                      lambda req: (sent.update({"body": req.body}), (202, {"id": "e2", "state": "queued"}))[1])
+        nt8.nt_data_export("ES 12-26", "20261021", "20261218", wait_s=0)
+    import json
+    body = json.loads(sent["body"])
+    assert "outDir" not in body and "provenanceLabel" not in body, body
+    assert body["marketDataType"] == "Last" and body["format"] == "csv", body
+
+
+def test_export_error_reaches_caller_and_never_polls():
+    with FakeAddon() as fake:
+        fake.json("/data/export", {"error": "tick export currently supports only tick:1, the raw saved tick series"},
+                  method="POST", status=400)
+        result = nt8.nt_data_export("ES 12-26", "20261021", "20261218", interval="tick:5")
+    assert "tick:1" in result["error"], result
+
+
+def test_export_status_and_cancel_pass_through():
+    with FakeAddon() as fake:
+        fake.json("/data/export/e1", {"id": "e1", "state": "running", "rows": 100})
+        assert nt8.nt_data_export_status("e1")["rows"] == 100
+        fake.json("/data/export/e1", {"ok": True, "state": "cancelled"}, method="DELETE")
+        assert nt8.nt_data_export_cancel("e1") == {"ok": True, "state": "cancelled"}
+
+
+def test_export_rejects_bad_client_date_before_http():
+    try:
+        nt8.nt_data_export("ES 12-26", "10/21/2026", "20261218")
+    except ValueError as exc:
+        assert "from_date" in str(exc), exc
+    else:
+        raise AssertionError("bad from_date did not raise")

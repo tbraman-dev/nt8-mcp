@@ -108,6 +108,75 @@ def nt_data_download_cancel(id: str) -> dict:
     return _addon_delete(f"/data/download/{id}")
 
 
+
+def _export_wire_date(value: str, name: str) -> str:
+    """Accept YYYYMMDD or YYYY-MM-DD and return the data module's YYYYMMDD wire form."""
+    text = (value or "").strip()
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        text = text.replace("-", "")
+    if len(text) != 8 or not text.isdigit():
+        raise ValueError(f"{name} must be YYYYMMDD or YYYY-MM-DD")
+    return text
+
+
+@mcp.tool(name="nt_data_export")
+def nt_data_export(instrument: str, from_date: str, to_date: str, interval: str = "minute:1",
+                   format: str = "csv", out_dir: str = "", market_data_type: str = "Last",
+                   provenance_label: str = "", wait_s: int = 600) -> dict:
+    """Export bars already saved in NinjaTrader's local repository to CSV or JSON, without using the data
+    provider and without changing any chart. interval is "minute:N" (N=1..1440), "tick:1" (the raw saved tick
+    series), or "day:1". from_date/to_date accept YYYYMMDD or YYYY-MM-DD and are inclusive calendar dates.
+    format is csv or json. CSV columns are time,open,high,low,close,volume; JSON is one object with a bars
+    array. Times are written exactly as NinjaTrader's loaded Bars series returns them, with no timezone
+    conversion; read the timeNote in the export and provenance before joining them to UTC data. out_dir must
+    be absolute when passed; omitted uses Documents/NinjaTrader 8/NT8Bridge/exports. market_data_type
+    defaults to Last. provenance_label is copied verbatim into the sidecar so the caller can mark ownership
+    or overlap with another data pull. This queues an AddOn job (202) and polls it up to wait_s seconds. The
+    result includes path, provenancePath, rows, bytes, firstTime, lastTime and sha256. The endpoint reads with
+    LookupPolicies.Repository only: missing local data exports as missing rows, never as a silent provider
+    download. It places no orders and deletes nothing; output file names include the export id and queue timestamp and an
+    existing file is never overwritten."""
+    body = {
+        "instrument": instrument,
+        "interval": interval,
+        "from": _export_wire_date(from_date, "from_date"),
+        "to": _export_wire_date(to_date, "to_date"),
+        "format": format,
+        "marketDataType": market_data_type,
+    }
+    if out_dir:
+        body["outDir"] = out_dir
+    if provenance_label:
+        body["provenanceLabel"] = provenance_label
+    status = _addon_post("/data/export", body)
+    if "id" not in status:
+        return status
+    export_id = status["id"]
+    deadline = time.time() + wait_s
+    while status.get("state") in ("queued", "running") and time.time() < deadline:
+        time.sleep(app.POLL_S)
+        status = _addon_get(f"/data/export/{export_id}")
+    if status.get("state") in ("queued", "running"):
+        status = dict(status)
+        status["note"] = f"still running; call nt_data_export_status({export_id!r})"
+    return status
+
+
+@mcp.tool(name="nt_data_export_status")
+def nt_data_export_status(id: str) -> dict:
+    """Status of one saved-bars export by id from nt_data_export: state, progress rows/current chunk, and once
+    done the output path, provenance sidecar path, row count, byte size, first/last bar time and sha256."""
+    return _addon_get(f"/data/export/{id}")
+
+
+@mcp.tool(name="nt_data_export_cancel")
+def nt_data_export_cancel(id: str) -> dict:
+    """Cancel a queued or running saved-bars export by id. Cancellation is checked between repository chunks;
+    a chunk already inside NinjaTrader's loader finishes first. Nothing is deleted: a partial file, if one
+    exists, remains named .partial so it is never mistaken for a completed export."""
+    return _addon_delete(f"/data/export/{id}")
+
+
 @mcp.tool(name="nt_nrd_export")
 def nt_nrd_export(instrument_glob: str, out_dir: str, levels: list | None = None,
                   force: bool = False, replay_dir: str = "") -> dict:

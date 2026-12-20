@@ -58,7 +58,7 @@ Needs Windows, NinjaTrader 8 (a free Simulator install is enough) and Python 3.1
                  |  MCP
                  v
 +----------------------------------------------------------+
-|  nt8-mcp  (Python MCP server: 97 tools + the nt8 CLI)    |
+|  nt8-mcp  (Python MCP server: 100 tools + the nt8 CLI)    |
 +----------------------------------------------------------+
                  |  HTTP on localhost:7891
                  v
@@ -135,7 +135,7 @@ about the edit-compile-look-fix loop.
    account. So no order can go to a live, funded or broker-demo account, and the two
    account-changing features are off by default, on disk, in every clone (see
    [Order entry: Simulator only, off by default](#order-entry-simulator-only-off-by-default) and the [Safety model](#safety-model)).
-6. **It is MCP-native.** 89 typed tools with docstrings written for a model, grouped by module. No
+6. **It is MCP-native.** 100 typed tools with docstrings written for a model, grouped by module. No
    bespoke IPC layer, no prompt glue.
 7. **It closes the loop.** Build, compile, backtest, run on Sim or in a replay, and compare the
    fills (the simulation bench above).
@@ -423,6 +423,9 @@ compile.
 | `nt_data_download(instrument, from_date, to_date, kinds=["replay"], types=["Last","Bid","Ask"], overwrite=False, big=False)` | Fills missing historical data (tick / minute / day, or Market Replay) from the connected data provider into NT8's own store. Ranges wider than 10 days need `big=True`. See below |
 | `nt_data_download_status(id)` | Status of one download job |
 | `nt_data_download_cancel(id)` | Cancel a queued or running download |
+| `nt_data_export(instrument, from_date, to_date, interval="minute:1", format="csv", out_dir="", market_data_type="Last", provenance_label="", wait_s=600)` | Exports bars already saved in the local repository to CSV or JSON, with a sha256 provenance sidecar. Never uses the provider, orders or charts |
+| `nt_data_export_status(id)` | Status of one saved-bars export |
+| `nt_data_export_cancel(id)` | Cancel a queued or running saved-bars export |
 
 `nt_data_download` writes into the same store every open chart, SuperDOM and running strategy
 reads, and spends the data provider's bandwidth. It needs no arming file: a download moves no
@@ -433,7 +436,8 @@ request a backtest makes. A backtest also fetches bars it lacks from the connect
 demand, so for a one-off test you may not need a download at all; `nt_data_probe` tells you how
 far back the provider goes.
 
-To use the downloaded tick and minute data in Python, export it offline to Parquet or CSV with
+To use downloaded tick and minute data in Python, export it with `nt_data_export` to CSV or JSON,
+or offline to Parquet/CSV with
 [`ninjatrader-to-parquet`](https://github.com/tbraman-dev/ninjatrader-to-parquet).
 
 ### Feeds and connections

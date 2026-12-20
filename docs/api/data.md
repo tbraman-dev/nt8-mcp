@@ -1,4 +1,4 @@
-# Data store — `/data/coverage`, `/data/download` (module `data`, `addon/NT8Bridge.Data.cs`)
+# Data store — `/data/coverage`, `/data/download`, `/data/export` (module `data`, `addon/NT8Bridge.Data*.cs`)
 
 Covers `/data/coverage`, `nt_nrd_export` (pure Python) and `/data/download`. Same conventions as
 `API.md`: JSON, UTF-8, `{"error":"…"}` on 4xx/5xx,
@@ -12,6 +12,9 @@ times local NT8 `yyyy-MM-ddTHH:mm:ss`. Dates on this module's wire are always `Y
 | POST | `/data/download` | `202 {"id":"d1","state":"queued","days":N,…}` — below |
 | GET | `/data/download/{id}` | the job document — below |
 | DELETE | `/data/download/{id}` | `{"ok":true,"state":"cancelled"}` |
+| POST | `/data/export` | `202 {"id":"e1","state":"queued",…}` — saved bars to CSV/JSON |
+| GET | `/data/export/{id}` | the export job document |
+| DELETE | `/data/export/{id}` | `{"ok":true,"state":"cancelled"}` |
 
 Everything in this module does file I/O on an `HttpListener` thread pool thread. No
 dispatcher hop, no `Draw.*`, no order/position/account touch anywhere.
@@ -276,7 +279,7 @@ Both are re-checked before every date of a running job; exposure mid-run ends th
 ### `GET /data/download/{id}`
 
 ```json
-{"id":"d1","state":"running","instrument":"ES 12-26","from":"20260901","to":"20260910",
+{"id":"d1","state":"running","instrument":"ES 12-26","instrumentResolved":"ESZ6","from":"20260901","to":"20260910",
  "kinds":["replay"],"types":["Last","Bid","Ask"],"overwrite":false,"big":false,
  "days":10,"current":"20260903",
  "queuedAt":"2026-09-18T10:00:00","startedAt":"2026-09-18T10:00:00","finishedAt":null,"seconds":null,
@@ -288,6 +291,10 @@ Both are re-checked before every date of a running job; exposure mid-run ends th
  "anyLive":false,"anyNonSim":true,
  "freeDiskBytes":412316860416}
 ```
+
+`instrument` is the requested contract name. `instrumentResolved` is NinjaTrader's resolved symbol.
+Store verification uses the requested contract folder because NinjaTrader writes folders such as
+`NQ 03-27` even when the resolved symbol is `NQH7`.
 
 `state`: `queued` | `running` | `done` | `error` | `cancelled` | `refused`.
 `refused` means exposure (a position or working order) appeared mid-run and the job stopped
@@ -333,6 +340,56 @@ With a broker-adapter connection connected (`anyLive:true`, `anyNonSim:true`) an
 `DownloadFromProvider` itself: tried first on every connected candidate, still fails on this
 machine for every candidate and every day (`"download reported failure"`) — kept as the first
 attempt in case another machine's provider answers it, but never the only path.
+
+---
+
+## `POST /data/export` — saved bars, no provider
+
+Exports bars already present in NinjaTrader's local repository/cache. Unlike `/data/download`, it
+never asks the connected provider for anything. The loader passes `LookupPolicies.Repository`
+without `LookupPolicies.Provider`. Missing local data becomes missing rows, not a silent download.
+It writes only the export file and its provenance sidecar. It changes no chart and touches no order,
+position or account.
+
+```json
+{"instrument":"NQ 12-26","interval":"minute:1","from":"20261021","to":"20261218",
+ "format":"csv","outDir":"C:/backtest-data","marketDataType":"Last",
+ "provenanceLabel":"devin actual contracts; overlap with Muse pull is intentional"}
+→ 202 {"id":"e1","state":"queued","outDir":"C:/backtest-data"}
+```
+
+Fields:
+
+- `instrument`: required. The requested spelling stays in `instrument` and file names. The resolved
+  symbol is reported separately as `instrumentResolved`, for example `NQZ6`.
+- `interval`: `minute:N` with N 1..1440, `tick:1`, or `day:1`. The bare kind means value 1. Larger
+  tick bars are refused because day chunking would change their boundaries.
+- `from` / `to`: inclusive calendar dates, `YYYYMMDD`.
+- `format`: `csv` or `json`. CSV columns are `time,open,high,low,close,volume`. JSON is one object
+  with `schema`, request metadata and a `bars` array.
+- `outDir`: optional absolute directory. Omitted uses `Documents\NinjaTrader 8\NT8Bridge\exports`.
+- `marketDataType`: default `Last`; any valid NinjaTrader `MarketDataType` name.
+- `provenanceLabel`: copied verbatim into the job document and sidecar. Use it to label ownership
+  and overlap with another data pull.
+
+Only one export runs at a time. A second request gets `409`. Tick ranges are capped at 400 days per
+request and other kinds at 3650 days. Split wider requests. `tick:1` and `minute:1` are chunked by
+calendar day so memory stays bounded. Other minute values and day bars use one request because
+splitting their input window can change bar boundaries.
+
+The final file name embeds the export id and queue timestamp and is never overwritten. Rows are written to
+`<name>.partial` first and committed by rename. A cancelled or failed export leaves the partial file
+in place. Nothing is deleted. The status document reports `path`, `partialPath`, `provenancePath`,
+`rows`, `bytes`, `firstTime`, `lastTime`, `sha256`, `savedOnly:true` and
+`lookupPolicy:"Repository"`.
+
+CSV/JSON bar times are exactly what NinjaTrader's loaded `Bars` series returns, serialized as
+`yyyy-MM-ddTHH:mm:ss.fffffff`. **No timezone conversion is applied.** Read `timeNote` in the file
+and provenance before joining the data to UTC or another source.
+
+The sidecar `<file>.provenance.json` carries the same identity and statistics plus machine,
+NinjaTrader version, AddOn version, explicit `orders:"none"`, `chartChanges:"none"`, and
+`providerAccess:"none requested; holes in the saved store remain holes in the export"`.
 
 ---
 
@@ -393,5 +450,8 @@ apart) and `nrd_book.shade(lots)` into a 0-255 rank shade.
 | `nt_data_download(instrument, from_date, to_date, kinds=None, types=None, overwrite=False, big=False)` | `POST /data/download` |
 | `nt_data_download_status(id)` | `GET /data/download/{id}` |
 | `nt_data_download_cancel(id)` | `DELETE /data/download/{id}` |
+| `nt_data_export(instrument, from_date, to_date, interval="minute:1", format="csv", out_dir="", market_data_type="Last", provenance_label="", wait_s=600)` | `POST /data/export` + poll |
+| `nt_data_export_status(id)` | `GET /data/export/{id}` |
+| `nt_data_export_cancel(id)` | `DELETE /data/export/{id}` |
 | `nt_nrd_export(instrument_glob, out_dir, levels=None, force=False, replay_dir="")` | local only |
 | `nt_nrd_book(contract, session_date, out_dir, step_s=1, t_from="", t_to="", replay_dir="")` | local only |
