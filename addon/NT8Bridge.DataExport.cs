@@ -23,6 +23,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 		private static readonly object Data_exportGate = new object();
 		private static readonly Dictionary<string, Data_ExportJob> Data_exportJobs = new Dictionary<string, Data_ExportJob>(StringComparer.OrdinalIgnoreCase);
 		private static int Data_exportCounter;
+		private static bool Data_exportWorkerActive;
+		private static Thread Data_exportThread;
 		private static readonly TimeSpan Data_ExportRequestTimeout = TimeSpan.FromMinutes(30);
 
 		private sealed class Data_ExportJob
@@ -30,6 +32,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public string			Id;
 			public volatile string	State = "queued";		// queued|running|done|error|cancelled
 			public volatile bool	Cancel;
+			public bool				Committing;
 			public volatile string	Current;
 			public long				Rows;					// worker-owned; read with Interlocked.Read
 			public long				Bytes;					// worker-owned; read with Interlocked.Read
@@ -50,11 +53,19 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public DateTime			QueuedAt = DateTime.Now, StartedAt, FinishedAt;
 		}
 
+		private sealed class Data_ExportLoadGate
+		{
+			public readonly object Sync = new object();
+			public bool Abandoned;
+		}
+
 		private sealed class Data_ExportWriter
 		{
 			public StreamWriter Writer;
 			public Data_ExportJob Job;
 			public bool FirstJson = true;
+			public DateTime MaxWrittenTime = DateTime.MinValue;
+			public bool SkippingOverlap;
 
 			private static string Num(double v)
 			{
@@ -63,12 +74,33 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 			/// <summary>Write bars inside the requested exact window. NinjaTrader can answer with rows outside it,
 			/// so the boundary is enforced here instead of trusting Count.</summary>
-			public void WriteBars(Data.Bars bars, DateTime endExclusive)
+			public void WriteBars(Data.Bars bars, DateTime startInclusive, DateTime endExclusive)
 			{
+				bool firstInChunk = true;
 				for (int i = 0; i < bars.Count; i++)
 				{
 					DateTime t = bars.GetTime(i);
-					if (t < Job.From || t >= endExclusive) continue;
+					if (t < startInclusive || t >= endExclusive) continue;
+
+					// NinjaTrader answers a Monday request with the Sunday-evening open of Monday's
+					// session. The Sunday calendar-day request has already written those rows. Skip that
+					// repeated prefix by the high-water mark, but never skip same-timestamp ticks inside
+					// one series: equal times are legitimate distinct trades there.
+					if (firstInChunk)
+					{
+						firstInChunk = false;
+						if (MaxWrittenTime != DateTime.MinValue && t <= MaxWrittenTime) SkippingOverlap = true;
+					}
+					if (SkippingOverlap)
+					{
+						if (t <= MaxWrittenTime) continue;
+						SkippingOverlap = false;
+					}
+					else if (MaxWrittenTime != DateTime.MinValue && t < MaxWrittenTime)
+					{
+						SkippingOverlap = true;
+						continue;
+					}
 					string ts = t.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture);
 					double o = bars.GetOpen(i), h = bars.GetHigh(i), l = bars.GetLow(i), c = bars.GetClose(i), v = bars.GetVolume(i);
 					if (Job.Format == "csv")
@@ -95,6 +127,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 					Interlocked.Increment(ref Job.Rows);
 					if (Job.FirstTime == DateTime.MinValue) Job.FirstTime = t;
 					Job.LastTime = t;
+					if (t > MaxWrittenTime) MaxWrittenTime = t;
 				}
 			}
 		}
@@ -135,6 +168,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 			return Path.Combine(Core.Globals.UserDataDir, "NT8Bridge", "exports");
 		}
 
+		private static bool Data_ExportFullyQualifiedPath(string path)
+		{
+			if (string.IsNullOrEmpty(path)) return false;
+			if (path.StartsWith("\\\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal)) return true;
+			return path.Length >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))
+				&& path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+		}
+
 		private static Data_ExportJob Data_ExportFind(string id)
 		{
 			lock (Data_exportGate) { Data_ExportJob j; return Data_exportJobs.TryGetValue(id, out j) ? j : null; }
@@ -152,8 +193,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 			try
 			{
-				string name = JGetStr(req, "instrument", null);
-				if (string.IsNullOrEmpty(name)) return Err(ref status, 400, "instrument is required");
+				string name = (JGetStr(req, "instrument", null) ?? "").Trim();
+				if (name.Length == 0) return Err(ref status, 400, "instrument is required");
 				Instrument inst = null;
 				try { inst = Instrument.GetInstrument(name); } catch (Exception ex) { return Err(ref status, 400, "instrument '" + name + "': " + Deep(ex)); }
 				if (inst == null) return Err(ref status, 400, "unknown instrument '" + name + "'");
@@ -177,12 +218,21 @@ namespace NinjaTrader.NinjaScript.AddOns
 				if (format != "csv" && format != "json") return Err(ref status, 400, "format must be csv|json");
 
 				string marketDataType = (JGetStr(req, "marketDataType", "Last") ?? "").Trim();
-				try { Enum.Parse(typeof(Data.MarketDataType), marketDataType, true); }
+				Data.MarketDataType parsedMarketDataType;
+				try
+				{
+					if (!Enum.GetNames(typeof(Data.MarketDataType)).Any(n => string.Equals(n, marketDataType, StringComparison.OrdinalIgnoreCase)))
+						return Err(ref status, 400, "marketDataType must be a NinjaTrader MarketDataType name such as Last|Bid|Ask");
+					parsedMarketDataType = (Data.MarketDataType)Enum.Parse(typeof(Data.MarketDataType), marketDataType, true);
+				}
 				catch { return Err(ref status, 400, "marketDataType must be a NinjaTrader MarketDataType name such as Last|Bid|Ask"); }
+				marketDataType = parsedMarketDataType.ToString();
 
 				string outDir = (JGetStr(req, "outDir", "") ?? "").Trim();
 				outDir = outDir.Length == 0 ? Data_ExportDefaultDir() : Environment.ExpandEnvironmentVariables(outDir);
-				if (!Path.IsPathRooted(outDir)) return Err(ref status, 400, "outDir must be an absolute path");
+				if (!Data_ExportFullyQualifiedPath(outDir)) return Err(ref status, 400, "outDir must be a fully qualified Windows path (X:\\... or \\\\server\\share)");
+				try { outDir = Path.GetFullPath(outDir); }
+				catch (Exception ex) { return Err(ref status, 400, "outDir is not a valid path: " + ex.Message); }
 
 				var job = new Data_ExportJob
 				{
@@ -192,18 +242,32 @@ namespace NinjaTrader.NinjaScript.AddOns
 					QueuedAt = DateTime.Now
 				};
 				job.Id = "e" + Interlocked.Increment(ref Data_exportCounter);
+				var t = new Thread(() => Data_ExportRun(job)) { IsBackground = true, Name = "NT8Bridge-export-" + job.Id };
 				lock (Data_exportGate)
 				{
+					bool busy = Data_exportWorkerActive;
 					foreach (var runningJob in Data_exportJobs.Values)
-						if (runningJob.State == "queued" || runningJob.State == "running")
-						{
-							status = 409;
-							return Obj(P("error", Q("another data export is queued or running — poll it or cancel it first")));
-						}
+						if (runningJob.State == "queued" || runningJob.State == "running") busy = true;
+					if (busy)
+					{
+						status = 409;
+						return Obj(P("error", Q("another data export is queued or running — poll it or cancel it first")));
+					}
 					Data_exportJobs[job.Id] = job;
+					Data_exportWorkerActive = true;
+					Data_exportThread = t;
 				}
-				var t = new Thread(() => Data_ExportRun(job)) { IsBackground = true, Name = "NT8Bridge-export-" + job.Id };
-				t.Start();
+				try { t.Start(); }
+				catch (Exception ex)
+				{
+					lock (Data_exportGate)
+					{
+						Data_exportJobs.Remove(job.Id);
+						Data_exportWorkerActive = false;
+						if (ReferenceEquals(Data_exportThread, t)) Data_exportThread = null;
+					}
+					return Err(ref status, 500, "could not start data export worker: " + ex.Message);
+				}
 				Log("data export " + job.Id + " queued " + job.InstrumentName + " " + interval + " "
 					+ job.From.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".." + job.To.ToString("yyyyMMdd", CultureInfo.InvariantCulture)
 					+ " -> " + outDir);
@@ -217,13 +281,26 @@ namespace NinjaTrader.NinjaScript.AddOns
 		{
 			var job = Data_ExportFind(id);
 			if (job == null) return Err(ref status, 404, "no data export '" + id + "'");
-			job.Cancel = true;
+			bool committing = false;
 			lock (Data_exportGate)
-				if (job.State == "queued" || job.State == "running")
+			{
+				if (job.State == "queued")
 				{
+					job.Cancel = true;
 					job.State = "cancelled"; job.Error = "cancelled by DELETE"; job.FinishedAt = DateTime.Now;
 				}
-			return Obj(P("ok", "true"), P("state", Q(job.State)));
+				else if (job.State == "running")
+				{
+					if (job.Committing) committing = true;
+					else job.Cancel = true;
+				}
+			}
+			if (committing)
+			{
+				status = 409;
+				return Obj(P("error", Q("data export is already committing and cannot be cancelled")), P("state", Q(job.State)));
+			}
+			return Obj(P("ok", "true"), P("state", Q(job.State)), P("cancelRequested", job.Cancel ? "true" : "false"));
 		}
 
 		private static void Data_ExportCancelAll(string why)
@@ -234,11 +311,24 @@ namespace NinjaTrader.NinjaScript.AddOns
 			{
 				j.Cancel = true;
 				lock (Data_exportGate)
-					if (j.State == "queued" || j.State == "running")
+					if (j.State == "queued" && !j.Committing)
 					{
 						j.State = "cancelled"; j.Error = why; j.FinishedAt = DateTime.Now;
 					}
 			}
+		}
+
+		private static void Data_ExportJoinShutdown()
+		{
+			Thread t;
+			lock (Data_exportGate) t = Data_exportThread;
+			if (t == null || ReferenceEquals(t, Thread.CurrentThread)) return;
+			try
+			{
+				if (t.Join(3000))
+					lock (Data_exportGate) if (ReferenceEquals(Data_exportThread, t)) Data_exportThread = null;
+			}
+			catch { }
 		}
 
 		private static string Data_ExportStatus(string id, ref int status)
@@ -265,6 +355,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 				P("firstTime", Q(job.FirstTime == DateTime.MinValue ? null : job.FirstTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture))),
 				P("lastTime", Q(job.LastTime == DateTime.MinValue ? null : job.LastTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture))),
 				P("sha256", Q(job.Sha256)), P("error", Q(job.Error)), P("current", Q(job.Current)),
+				P("cancelRequested", job.Cancel ? "true" : "false"),
 				P("savedOnly", "true"), P("lookupPolicy", Q("Repository")),
 				P("timeNote", Q("bar times are written exactly as NinjaTrader's loaded Bars series returns them; no timezone conversion is applied")),
 				P("queuedAt", Tm(job.QueuedAt)), P("startedAt", Tm(job.StartedAt)), P("finishedAt", Tm(job.FinishedAt)),
@@ -278,35 +369,42 @@ namespace NinjaTrader.NinjaScript.AddOns
 				+ job.From.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "-"
 				+ job.To.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "_"
 				+ Data_ExportSafeName(job.MarketDataType) + "_" + job.Id
-				+ "-" + job.QueuedAt.ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture) + "." + job.Format;
+				+ "-" + job.QueuedAt.ToUniversalTime().ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture) + "Z." + job.Format;
 		}
 
 		/// <summary>1-minute and 1-tick series can be day-chunked without changing bar boundaries. Other minute
 		/// values are loaded in one request because cutting the request window can change which input minutes form
-		/// an output bar. Day bars are already session objects and are loaded in one request too.</summary>
-		private static List<Tuple<DateTime, DateTime>> Data_ExportChunks(Data_ExportJob job, DateTime endExclusive)
+		/// an output bar. Day bars are already session objects and are loaded in one request too.
+		/// Tuple items are queryFrom, queryEndExclusive and outputEndExclusive. The extra terminal query is
+		/// deliberate: a Monday-Friday request returns that session's prior evening, so only the next calendar
+		/// day's request exposes evening rows stamped on the inclusive `to` date. The writer still filters those
+		/// rows to the caller's exact calendar window and removes any repeated overlap prefix.</summary>
+		private static List<Tuple<DateTime, DateTime, DateTime>> Data_ExportChunks(Data_ExportJob job, DateTime endExclusive)
 		{
-			var chunks = new List<Tuple<DateTime, DateTime>>();
+			var chunks = new List<Tuple<DateTime, DateTime, DateTime>>();
 			bool daily = job.Kind == "tick" || (job.Kind == "minute" && job.Value == 1);
-			if (!daily) { chunks.Add(Tuple.Create(job.From, endExclusive)); return chunks; }
+			if (!daily) { chunks.Add(Tuple.Create(job.From, endExclusive, endExclusive)); return chunks; }
 			for (var d = job.From.Date; d < endExclusive; d = d.AddDays(1))
 			{
-				DateTime end = d.AddDays(1) < endExclusive ? d.AddDays(1) : endExclusive;
-				chunks.Add(Tuple.Create(d, end));
+				DateTime queryEnd = d.AddDays(1);
+				DateTime outputEnd = queryEnd < endExclusive ? queryEnd : endExclusive;
+				chunks.Add(Tuple.Create(d, queryEnd, outputEnd));
 			}
+			chunks.Add(Tuple.Create(endExclusive, endExclusive.AddDays(1), endExclusive));
 			return chunks;
 		}
 
 		/// <summary>One repository-only Bars.GetBars request, written as it answers. The same 16-argument public
 		/// loader the backtest uses, but with LookupPolicies.Repository only: Provider is deliberately absent.</summary>
 		private static bool Data_ExportLoad(Data_ExportJob job, Data.BarsPeriod bp, Data.TradingHours th,
-			DateTime from, DateTime endExclusive, Data_ExportWriter output, out string error)
+			DateTime from, DateTime endExclusive, DateTime outputEndExclusive, Data_ExportWriter output, out string error)
 		{
 			error = null;
 			ErrorCode ec = ErrorCode.NoError;
 			string emsg = null, writeError = null;
 			try
 			{
+				var abandoned = new Data_ExportLoadGate();
 				using (var done = new ManualResetEventSlim(false))
 				{
 					Data.Bars.GetBars(job.Instrument, bp, from, endExclusive.AddTicks(-1), th,
@@ -315,15 +413,31 @@ namespace NinjaTrader.NinjaScript.AddOns
 						false, null, false, null,
 						(b, code, msg, state) =>
 						{
-							ec = code; emsg = msg;
-							try { if (code == ErrorCode.NoError && b != null) output.WriteBars(b, endExclusive); }
-							catch (Exception ex) { writeError = Deep(ex); }
-							try { done.Set(); } catch { }
+							lock (abandoned.Sync)
+							{
+								if (abandoned.Abandoned) return;
+								ec = code; emsg = msg;
+								try { if (code == ErrorCode.NoError && b != null) output.WriteBars(b, job.From, outputEndExclusive); }
+								catch (Exception ex) { writeError = Deep(ex); }
+								try { done.Set(); } catch { }
+							}
 						});
-					if (!done.Wait(Data_ExportRequestTimeout))
+					var deadline = DateTime.UtcNow + Data_ExportRequestTimeout;
+					for (;;)
 					{
-						error = "repository did not answer in " + Data_ExportRequestTimeout.TotalMinutes.ToString("F0", CultureInfo.InvariantCulture) + " minutes";
-						return false;
+						if (done.Wait(TimeSpan.FromMilliseconds(250))) break;
+						if (job.Cancel || !running)
+						{
+							lock (abandoned.Sync) abandoned.Abandoned = true;
+							error = "cancelled";
+							return false;
+						}
+						if (DateTime.UtcNow >= deadline)
+						{
+							lock (abandoned.Sync) abandoned.Abandoned = true;
+							error = "repository did not answer in " + Data_ExportRequestTimeout.TotalMinutes.ToString("F0", CultureInfo.InvariantCulture) + " minutes";
+							return false;
+						}
 					}
 				}
 			}
@@ -373,94 +487,125 @@ namespace NinjaTrader.NinjaScript.AddOns
 					P("nt8Version", Q(Core.Globals.ProductVersion)),
 					P("machine", Q(Environment.MachineName)))),
 				P("timeNote", Q("bar times are written exactly as NinjaTrader's loaded Bars series returns them; no timezone conversion is applied")));
-			File.WriteAllText(job.ProvenancePath, json + "\n", new System.Text.UTF8Encoding(false));
+			string partialProvenance = job.ProvenancePath + ".partial";
+			using (var pfs = new FileStream(partialProvenance, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+			using (var pw = new StreamWriter(pfs, new System.Text.UTF8Encoding(false)))
+				pw.Write(json + "\n");
+			File.Move(partialProvenance, job.ProvenancePath);
 		}
 
 		private static void Data_ExportRun(Data_ExportJob job)
 		{
 			job.StartedAt = DateTime.Now;
-			lock (Data_exportGate) if (job.State == "queued") job.State = "running";
+			lock (Data_exportGate) if (job.State == "queued" && !job.Cancel) job.State = "running";
+			string terminalState = null;
 			try
 			{
-				Directory.CreateDirectory(job.OutDir);
-				string finalPath = Path.Combine(job.OutDir, Data_ExportFileName(job));
-				job.PartialPath = finalPath + ".partial";
-				job.ProvenancePath = finalPath + ".provenance.json";
-				if (File.Exists(finalPath)) throw new IOException("refusing to overwrite existing file " + finalPath);
-				if (File.Exists(job.ProvenancePath)) throw new IOException("refusing to overwrite existing provenance " + job.ProvenancePath);
-
-				var bp = new Data.BarsPeriod
+				if (job.Cancel || !running || job.State != "running")
 				{
-					BarsPeriodType = Data_PeriodType(job.Kind),
-					Value = job.Value,
-					MarketDataType = (Data.MarketDataType)Enum.Parse(typeof(Data.MarketDataType), job.MarketDataType, true)
-				};
-				var th = job.Instrument.MasterInstrument.TradingHours;
-				DateTime endExclusive = job.To.Date.AddDays(1);
-				long bytes = 0;
-
-				using (var fs = new FileStream(job.PartialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-				using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(false), 65536))
-				{
-					var output = new Data_ExportWriter { Writer = writer, Job = job };
-					if (job.Format == "csv")
-						writer.Write("time,open,high,low,close,volume\n");
-					else
-					{
-						writer.Write("{\"schema\":\"nt8-bars-v1\",\"instrument\":"); writer.Write(Q(job.InstrumentName));
-						writer.Write(",\"interval\":"); writer.Write(Q(job.Kind + ":" + job.Value.ToString(CultureInfo.InvariantCulture)));
-						writer.Write(",\"marketDataType\":"); writer.Write(Q(job.MarketDataType));
-						writer.Write(",\"timeNote\":\"bar times are written exactly as NinjaTrader's loaded Bars series returns them; no timezone conversion is applied\",\"bars\":[\n");
-					}
-
-					foreach (var chunk in Data_ExportChunks(job, endExclusive))
-					{
-						if (job.Cancel || !running) break;
-						job.Current = chunk.Item1.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
-						string loadError;
-						if (!Data_ExportLoad(job, bp, th, chunk.Item1, chunk.Item2, output, out loadError))
-							throw new Exception("chunk " + job.Current + ": " + loadError);
-					}
-
-					if (!job.Cancel && running)
-					{
-						if (job.Format == "json")
-						{
-							writer.Write("\n],\"rows\":"); writer.Write(Interlocked.Read(ref job.Rows).ToString(CultureInfo.InvariantCulture));
-							writer.Write(",\"savedOnly\":true,\"lookupPolicy\":\"Repository\"}\n");
-						}
-						writer.Flush();
-						bytes = fs.Length;
-					}
-				}
-
-				if (job.Cancel || !running)
-				{
-					lock (Data_exportGate) if (job.State == "running") job.State = "cancelled";
 					if (string.IsNullOrEmpty(job.Error)) job.Error = "cancelled";
+					terminalState = "cancelled";
 				}
 				else
 				{
-					File.Move(job.PartialPath, finalPath);	// finalPath embeds the unique job id; no overwrite
-					job.Path = finalPath;
-					Interlocked.Exchange(ref job.Bytes, new FileInfo(finalPath).Length);
-					if (bytes > 0 && Interlocked.Read(ref job.Bytes) != bytes) throw new IOException("final byte count changed during commit");
-					job.Sha256 = Data_ExportSha256(finalPath);
-					Data_ExportWriteProvenance(job);
-					lock (Data_exportGate) if (job.State == "running") job.State = "done";
+					Directory.CreateDirectory(job.OutDir);
+					string finalPath = Path.Combine(job.OutDir, Data_ExportFileName(job));
+					job.PartialPath = finalPath + ".partial";
+					job.ProvenancePath = finalPath + ".provenance.json";
+					if (File.Exists(finalPath)) throw new IOException("refusing to overwrite existing file " + finalPath);
+					if (File.Exists(job.ProvenancePath)) throw new IOException("refusing to overwrite existing provenance " + job.ProvenancePath);
+
+					var bp = new Data.BarsPeriod
+					{
+						BarsPeriodType = Data_PeriodType(job.Kind),
+						Value = job.Value,
+						MarketDataType = (Data.MarketDataType)Enum.Parse(typeof(Data.MarketDataType), job.MarketDataType, true)
+					};
+					var th = job.Instrument.MasterInstrument.TradingHours;
+					DateTime endExclusive = job.To.Date.AddDays(1);
+					long bytes = 0;
+
+					using (var fs = new FileStream(job.PartialPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+					using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(false), 65536))
+					{
+						var output = new Data_ExportWriter { Writer = writer, Job = job };
+						if (job.Format == "csv")
+							writer.Write("time,open,high,low,close,volume\n");
+						else
+						{
+							writer.Write("{\"schema\":\"nt8-bars-v1\",\"instrument\":"); writer.Write(Q(job.InstrumentName));
+							writer.Write(",\"interval\":"); writer.Write(Q(job.Kind + ":" + job.Value.ToString(CultureInfo.InvariantCulture)));
+							writer.Write(",\"marketDataType\":"); writer.Write(Q(job.MarketDataType));
+							writer.Write(",\"timeNote\":\"bar times are written exactly as NinjaTrader's loaded Bars series returns them; no timezone conversion is applied\",\"bars\":[\n");
+						}
+
+						foreach (var chunk in Data_ExportChunks(job, endExclusive))
+						{
+							if (job.Cancel || !running) break;
+							job.Current = chunk.Item1.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+							string loadError;
+							if (!Data_ExportLoad(job, bp, th, chunk.Item1, chunk.Item2, chunk.Item3, output, out loadError))
+								throw new Exception("chunk " + job.Current + ": " + loadError);
+						}
+
+						if (!job.Cancel && running)
+						{
+							if (job.Format == "json")
+							{
+								writer.Write("\n],\"rows\":"); writer.Write(Interlocked.Read(ref job.Rows).ToString(CultureInfo.InvariantCulture));
+								writer.Write(",\"savedOnly\":true,\"lookupPolicy\":\"Repository\"}\n");
+							}
+							writer.Flush();
+							bytes = fs.Length;
+						}
+					}
+
+					bool mayCommit = false;
+					lock (Data_exportGate)
+					{
+						if (!job.Cancel && running && job.State == "running")
+						{
+							job.Committing = true;
+							mayCommit = true;
+						}
+					}
+					if (!mayCommit)
+					{
+						if (string.IsNullOrEmpty(job.Error)) job.Error = "cancelled";
+						terminalState = "cancelled";
+					}
+					else
+					{
+						File.Move(job.PartialPath, finalPath);	// finalPath embeds the unique job id; no overwrite
+						job.Path = finalPath;
+						Interlocked.Exchange(ref job.Bytes, new FileInfo(finalPath).Length);
+						if (bytes > 0 && Interlocked.Read(ref job.Bytes) != bytes) throw new IOException("final byte count changed during commit");
+						job.Sha256 = Data_ExportSha256(finalPath);
+						Data_ExportWriteProvenance(job);
+						terminalState = "done";
+					}
 				}
 			}
 			catch (Exception ex)
 			{
-				job.Error = Deep(ex);
-				lock (Data_exportGate) if (job.State == "running" || job.State == "queued") job.State = "error";
+				if (string.IsNullOrEmpty(job.Error)) job.Error = Deep(ex);
+				terminalState = !job.Committing && (job.Cancel || !running) ? "cancelled" : "error";
 				Log("data export " + job.Id + ": " + ex);
 			}
 			finally
 			{
-				job.Current = null;
-				job.FinishedAt = DateTime.Now;
-				Log("data export " + job.Id + " " + job.State + " rows=" + Interlocked.Read(ref job.Rows).ToString(CultureInfo.InvariantCulture));
+				string finalState;
+				lock (Data_exportGate)
+				{
+					job.Current = null;
+					job.FinishedAt = DateTime.Now;
+					if (job.State == "queued" || job.State == "running")
+						job.State = terminalState ?? (job.Cancel || !running ? "cancelled" : "error");
+					finalState = job.State;
+					Data_exportWorkerActive = false;
+					if (ReferenceEquals(Data_exportThread, Thread.CurrentThread)) Data_exportThread = null;
+				}
+				Log("data export " + job.Id + " " + finalState + " rows=" + Interlocked.Read(ref job.Rows).ToString(CultureInfo.InvariantCulture));
 			}
 		}
 	}

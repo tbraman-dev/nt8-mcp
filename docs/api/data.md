@@ -14,7 +14,7 @@ times local NT8 `yyyy-MM-ddTHH:mm:ss`. Dates on this module's wire are always `Y
 | DELETE | `/data/download/{id}` | `{"ok":true,"state":"cancelled"}` |
 | POST | `/data/export` | `202 {"id":"e1","state":"queued",…}` — saved bars to CSV/JSON |
 | GET | `/data/export/{id}` | the export job document |
-| DELETE | `/data/export/{id}` | `{"ok":true,"state":"cancelled"}` |
+| DELETE | `/data/export/{id}` | `{"ok":true,…,"cancelRequested":true}` or `409` once commit starts |
 
 Everything in this module does file I/O on an `HttpListener` thread pool thread. No
 dispatcher hop, no `Draw.*`, no order/position/account touch anywhere.
@@ -293,8 +293,9 @@ Both are re-checked before every date of a running job; exposure mid-run ends th
 ```
 
 `instrument` is the requested contract name. `instrumentResolved` is NinjaTrader's resolved symbol.
-Store verification uses the requested contract folder because NinjaTrader writes folders such as
-`NQ 03-27` even when the resolved symbol is `NQH7`.
+Store verification accepts NinjaTrader's authoritative folder when its leaf matches the requested spelling
+or the resolved instrument's full name. NinjaTrader can write folders such as `NQ 03-27` even when the
+resolved symbol is `NQH7`.
 
 `state`: `queued` | `running` | `done` | `error` | `cancelled` | `refused`.
 `refused` means exposure (a position or working order) appeared mid-run and the job stopped
@@ -367,7 +368,7 @@ Fields:
 - `from` / `to`: inclusive calendar dates, `YYYYMMDD`.
 - `format`: `csv` or `json`. CSV columns are `time,open,high,low,close,volume`. JSON is one object
   with `schema`, request metadata and a `bars` array.
-- `outDir`: optional absolute directory. Omitted uses `Documents\NinjaTrader 8\NT8Bridge\exports`.
+- `outDir`: optional fully qualified Windows directory (`X:\...` or UNC). Omitted uses `Documents\NinjaTrader 8\NT8Bridge\exports`.
 - `marketDataType`: default `Last`; any valid NinjaTrader `MarketDataType` name.
 - `provenanceLabel`: copied verbatim into the job document and sidecar. Use it to label ownership
   and overlap with another data pull.
@@ -375,13 +376,20 @@ Fields:
 Only one export runs at a time. A second request gets `409`. Tick ranges are capped at 400 days per
 request and other kinds at 3650 days. Split wider requests. `tick:1` and `minute:1` are chunked by
 calendar day so memory stays bounded. Other minute values and day bars use one request because
-splitting their input window can change bar boundaries.
+splitting their input window can change bar boundaries. NinjaTrader files the Sunday-evening open
+under the Monday session. The day-chunked exporter removes that repeated overlap and makes one extra
+terminal repository query, so rows stay ordered, each Sunday evening appears once, and evening rows
+stamped on the inclusive `to` date are included without emitting rows after it.
 
-The final file name embeds the export id and queue timestamp and is never overwritten. Rows are written to
-`<name>.partial` first and committed by rename. A cancelled or failed export leaves the partial file
-in place. Nothing is deleted. The status document reports `path`, `partialPath`, `provenancePath`,
-`rows`, `bytes`, `firstTime`, `lastTime`, `sha256`, `savedOnly:true` and
-`lookupPolicy:"Repository"`.
+The final file name embeds the export id and UTC queue timestamp and is never overwritten. Rows are written to
+`<name>.partial` first and committed by rename. The provenance sidecar uses the same partial-then-rename rule.
+A cancelled or failed export leaves the partial file in place. Nothing is deleted. The status document reports
+`path`, `partialPath`, `provenancePath`, `rows`, `bytes`, `firstTime`, `lastTime`, `sha256`,
+`cancelRequested`, `savedOnly:true` and `lookupPolicy:"Repository"`.
+
+`DELETE` on a queued export marks it `cancelled` at once. On a running export it sets `cancelRequested` and
+leaves `state` as `running` until the worker exits. Once the final commit starts, `DELETE` returns `409`
+because cancellation can no longer prevent the final file.
 
 CSV/JSON bar times are exactly what NinjaTrader's loaded `Bars` series returns, serialized as
 `yyyy-MM-ddTHH:mm:ss.fffffff`. **No timezone conversion is applied.** Read `timeNote` in the file

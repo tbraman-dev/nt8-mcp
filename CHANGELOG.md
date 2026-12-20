@@ -9,11 +9,12 @@
   `minute:1..1440`, `tick:1` and `day:1`; dates are inclusive. The loader deliberately passes
   `LookupPolicies.Repository` without `Provider`, so a missing day never becomes a silent historical
   download. The export places no orders, touches no account and changes no chart. Files are streamed
-  through a `.partial` sibling, include the export id and queue timestamp and are never overwritten. Each completed
+  through a `.partial` sibling, include the export id and UTC queue timestamp and are never overwritten. Each completed
   export writes a provenance sidecar with rows, bytes, sha256, first/last bar time, machine and
   versions. Bar times are exactly what NinjaTrader's loaded Bars series returns. No timezone
-  conversion is applied. `tick:1` and `minute:1` are day-chunked to bound memory. Wider intervals
-  use one request so bar boundaries do not change.
+  conversion is applied. `tick:1` and `minute:1` are day-chunked to bound memory. Overnight session
+  overlaps are filtered exactly once and a terminal chunk preserves evening rows stamped on the inclusive
+  end date. Wider intervals use one request so bar boundaries do not change.
 
 ### Fixed
 

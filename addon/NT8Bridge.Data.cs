@@ -93,6 +93,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 		{
 			Data_CancelAll("shutdown");
 			Data_ExportCancelAll("shutdown");
+			Data_ExportJoinShutdown();
 			Data_signal.Set();
 			// Only drop the reference when the thread really ended: a timed-out Join means a worker is
 			// still alive on the queue, and Start_Data's `Data_thread == null || !IsAlive` guard must
@@ -126,11 +127,15 @@ namespace NinjaTrader.NinjaScript.AddOns
 					{
 						var pt = kind == "tick" ? Data.BarsPeriodType.Tick : kind == "minute" ? Data.BarsPeriodType.Minute : Data.BarsPeriodType.Day;
 						string got = mi.Invoke(null, new object[] { inst, pt }) as string;
-						if (!string.IsNullOrEmpty(got) && Directory.Exists(got)
-							&& string.Equals(new DirectoryInfo(got).Name, name, StringComparison.OrdinalIgnoreCase))
+						if (!string.IsNullOrEmpty(got) && Directory.Exists(got))
 						{
-							source = "BarsBytes.GetDataDir";
-							return got;
+							string leaf = new DirectoryInfo(got).Name;
+							if (string.Equals(leaf, name, StringComparison.OrdinalIgnoreCase)
+								|| string.Equals(leaf, inst.FullName, StringComparison.OrdinalIgnoreCase))
+							{
+								source = "BarsBytes.GetDataDir";
+								return got;
+							}
 						}
 					}
 					catch (Exception ex) { Log("Data coverage: GetDataDir(" + name + "," + kind + "): " + Deep(ex)); }
@@ -445,8 +450,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
 			try
 			{
-				string name = JGetStr(req, "instrument", null);
-				if (string.IsNullOrEmpty(name)) return Err(ref status, 400, "instrument is required");
+				string name = (JGetStr(req, "instrument", null) ?? "").Trim();
+				if (name.Length == 0) return Err(ref status, 400, "instrument is required");
 				Instrument inst = null;
 				try { inst = Instrument.GetInstrument(name); } catch (Exception ex) { return Err(ref status, 400, "instrument '" + name + "': " + Deep(ex)); }
 				if (inst == null) return Err(ref status, 400, "unknown instrument '" + name + "'");

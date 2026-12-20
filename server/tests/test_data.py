@@ -273,3 +273,13 @@ def test_export_rejects_bad_client_date_before_http():
         assert "from_date" in str(exc), exc
     else:
         raise AssertionError("bad from_date did not raise")
+
+
+def test_export_rejects_unicode_digits_and_impossible_calendar_dates_before_http():
+    for bad in ("٢٠٢٦١٠٢١", "2026-02-30", "20260230"):
+        try:
+            nt8.nt_data_export("ES 12-26", bad, "20260301")
+        except ValueError as exc:
+            assert "from_date" in str(exc), exc
+        else:
+            raise AssertionError(f"bad from_date {bad!r} did not raise")

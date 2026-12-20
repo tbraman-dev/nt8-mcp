@@ -544,7 +544,7 @@ HttpListener thread — no dispatcher hop, no `Draw.*`, no order/position/accoun
 | POST | `/data/download` | `202 {"id":"d1","state":"queued",...}` — writes NT8 history, below |
 | POST | `/data/export` | `202 {"id":"e1","state":"queued",...}` — saved bars to CSV/JSON, below |
 | GET | `/data/export/{id}` | the export job document |
-| DELETE | `/data/export/{id}` | `{"ok":true,"state":"cancelled"}` |
+| DELETE | `/data/export/{id}` | `{"ok":true,...,"cancelRequested":true}` or `409` once commit starts |
 | GET | `/data/download/{id}` | the job document |
 | DELETE | `/data/download/{id}` | `{"ok":true,"state":"cancelled"}` |
 
@@ -616,9 +616,12 @@ the file, never a silent download. It places no orders, touches no account and c
 ```
 
 `interval`: `minute:1..1440`, `tick:1` (the raw saved tick series), or `day:1`. Dates are inclusive
-`YYYYMMDD`. CSV columns are `time,open,high,low,close,volume`. JSON is one object with `bars`. One
-export runs at a time. Output filenames include the export id and queue timestamp and are never overwritten. A
-`.partial` file is renamed only after completion. A sidecar `<file>.provenance.json` carries rows,
+`YYYYMMDD`. CSV columns are `time,open,high,low,close,volume`. JSON is one object with `bars`. Day-chunked
+exports keep overnight session rows ordered and exactly once, including evening rows stamped on the
+inclusive end date. One export runs at a time. `outDir` must be a fully qualified Windows path. Output filenames include the
+export id and UTC queue timestamp and are never overwritten. A `.partial` file is renamed only after
+completion. A running export stays `running` with `cancelRequested:true` after DELETE until its worker exits.
+Once final commit starts, DELETE returns `409`. A sidecar `<file>.provenance.json` carries rows,
 bytes, sha256, first/last bar time, machine, versions, the saved-only lookup policy and the caller's
 `provenanceLabel`. Bar times are written exactly as NinjaTrader's loaded `Bars` series returns. No
 timezone conversion is applied. Full contract: `docs/api/data.md`.
