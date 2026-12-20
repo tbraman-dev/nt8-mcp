@@ -26,6 +26,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 		private static bool Data_exportWorkerActive;
 		private static Thread Data_exportThread;
 		private static readonly TimeSpan Data_ExportRequestTimeout = TimeSpan.FromMinutes(30);
+		private const int Data_ExportSessionLookaheadDays = 3;
 
 		private sealed class Data_ExportJob
 		{
@@ -65,42 +66,25 @@ namespace NinjaTrader.NinjaScript.AddOns
 			public Data_ExportJob Job;
 			public bool FirstJson = true;
 			public DateTime MaxWrittenTime = DateTime.MinValue;
-			public bool SkippingOverlap;
 
 			private static string Num(double v)
 			{
 				return double.IsNaN(v) || double.IsInfinity(v) ? "" : v.ToString("R", CultureInfo.InvariantCulture);
 			}
 
-			/// <summary>Write bars inside the requested exact window. NinjaTrader can answer with rows outside it,
-			/// so the boundary is enforced here instead of trusting Count.</summary>
+			/// <summary>Write bars inside one disjoint output window. Queries intentionally overlap so evening
+			/// rows arrive with the session that contains them; only this strict clamp makes them exactly-once.
+			/// Equal timestamps stay valid distinct ticks. A backward timestamp is data corruption, so fail loudly.</summary>
 			public void WriteBars(Data.Bars bars, DateTime startInclusive, DateTime endExclusive)
 			{
-				bool firstInChunk = true;
 				for (int i = 0; i < bars.Count; i++)
 				{
 					DateTime t = bars.GetTime(i);
 					if (t < startInclusive || t >= endExclusive) continue;
-
-					// NinjaTrader answers a Monday request with the Sunday-evening open of Monday's
-					// session. The Sunday calendar-day request has already written those rows. Skip that
-					// repeated prefix by the high-water mark, but never skip same-timestamp ticks inside
-					// one series: equal times are legitimate distinct trades there.
-					if (firstInChunk)
-					{
-						firstInChunk = false;
-						if (MaxWrittenTime != DateTime.MinValue && t <= MaxWrittenTime) SkippingOverlap = true;
-					}
-					if (SkippingOverlap)
-					{
-						if (t <= MaxWrittenTime) continue;
-						SkippingOverlap = false;
-					}
-					else if (MaxWrittenTime != DateTime.MinValue && t < MaxWrittenTime)
-					{
-						SkippingOverlap = true;
-						continue;
-					}
+					if (MaxWrittenTime != DateTime.MinValue && t < MaxWrittenTime)
+						throw new InvalidDataException("NinjaTrader returned bars out of order: "
+							+ t.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture)
+							+ " after " + MaxWrittenTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture));
 					string ts = t.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture);
 					double o = bars.GetOpen(i), h = bars.GetHigh(i), l = bars.GetLow(i), c = bars.GetClose(i), v = bars.GetVolume(i);
 					if (Job.Format == "csv")
@@ -375,41 +359,31 @@ namespace NinjaTrader.NinjaScript.AddOns
 		/// <summary>1-minute and 1-tick series can be day-chunked without changing bar boundaries. Other minute
 		/// values are loaded in one request because cutting the request window can change which input minutes form
 		/// an output bar. Day bars are already session objects and are loaded in one request too.
-		/// Tuple items are queryFrom, queryEndExclusive and outputEndExclusive. The extra terminal query is
-		/// deliberate: a Monday-Friday request returns that session's prior evening, so only the next calendar
-		/// day's request exposes evening rows stamped on the inclusive `to` date. Minute values loaded in one
-		/// request pad their query end by one day for the same reason, while output still ends at endExclusive.
-		/// The writer filters those rows to the caller's exact calendar window and removes any repeated overlap prefix.</summary>
-		private static List<Tuple<DateTime, DateTime, DateTime>> Data_ExportChunks(Data_ExportJob job, DateTime endExclusive)
+		/// Tuple items are queryFrom, queryEndExclusive, outputStartInclusive and outputEndExclusive.
+		/// Output windows are disjoint half-open calendar days. Their query windows look three days ahead because
+		/// CME evening rows stamped on day D can belong to a later trading session; the strict output clamp keeps
+		/// those rows exactly once, including the rows stamped on the inclusive `to` date.</summary>
+		private static List<Tuple<DateTime, DateTime, DateTime, DateTime>> Data_ExportChunks(Data_ExportJob job, DateTime endExclusive)
 		{
-			var chunks = new List<Tuple<DateTime, DateTime, DateTime>>();
+			var chunks = new List<Tuple<DateTime, DateTime, DateTime, DateTime>>();
 			bool daily = job.Kind == "tick" || (job.Kind == "minute" && job.Value == 1);
 			if (!daily)
 			{
-				DateTime queryEnd = job.Kind == "minute" ? endExclusive.AddDays(1) : endExclusive;
-				chunks.Add(Tuple.Create(job.From, queryEnd, endExclusive));
+				chunks.Add(Tuple.Create(job.From, endExclusive.AddDays(Data_ExportSessionLookaheadDays), job.From, endExclusive));
 				return chunks;
 			}
 			for (var d = job.From.Date; d < endExclusive; d = d.AddDays(1))
 			{
-				DateTime queryEnd = d.AddDays(1);
-				DateTime outputEnd = queryEnd < endExclusive ? queryEnd : endExclusive;
-				chunks.Add(Tuple.Create(d, queryEnd, outputEnd));
+				DateTime outputEnd = d.AddDays(1) < endExclusive ? d.AddDays(1) : endExclusive;
+				chunks.Add(Tuple.Create(d, d.AddDays(1 + Data_ExportSessionLookaheadDays), d, outputEnd));
 			}
-			chunks.Add(Tuple.Create(endExclusive, endExclusive.AddDays(1), endExclusive));
 			return chunks;
-		}
-
-		private static string Data_ExportCurrentDate(Data_ExportJob job, DateTime chunkStart)
-		{
-			DateTime shown = chunkStart.Date > job.To.Date ? job.To.Date : chunkStart.Date;
-			return shown.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
 		}
 
 		/// <summary>One repository-only Bars.GetBars request, written as it answers. The same 16-argument public
 		/// loader the backtest uses, but with LookupPolicies.Repository only: Provider is deliberately absent.</summary>
 		private static bool Data_ExportLoad(Data_ExportJob job, Data.BarsPeriod bp, Data.TradingHours th,
-			DateTime from, DateTime endExclusive, DateTime outputEndExclusive, Data_ExportWriter output, out string error)
+			DateTime from, DateTime endExclusive, DateTime outputStartInclusive, DateTime outputEndExclusive, Data_ExportWriter output, out string error)
 		{
 			error = null;
 			ErrorCode ec = ErrorCode.NoError;
@@ -429,7 +403,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 							{
 								if (abandoned.Abandoned) return;
 								ec = code; emsg = msg;
-								try { if (code == ErrorCode.NoError && b != null) output.WriteBars(b, job.From, outputEndExclusive); }
+								try { if (code == ErrorCode.NoError && b != null) output.WriteBars(b, outputStartInclusive, outputEndExclusive); }
 								catch (Exception ex) { writeError = Deep(ex); }
 								try { done.Set(); } catch { }
 							}
@@ -554,9 +528,9 @@ namespace NinjaTrader.NinjaScript.AddOns
 						foreach (var chunk in Data_ExportChunks(job, endExclusive))
 						{
 							if (job.Cancel || !running) break;
-							job.Current = Data_ExportCurrentDate(job, chunk.Item1);
+							job.Current = chunk.Item1.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
 							string loadError;
-							if (!Data_ExportLoad(job, bp, th, chunk.Item1, chunk.Item2, chunk.Item3, output, out loadError))
+							if (!Data_ExportLoad(job, bp, th, chunk.Item1, chunk.Item2, chunk.Item3, chunk.Item4, output, out loadError))
 								throw new Exception("chunk " + job.Current + ": " + loadError);
 						}
 

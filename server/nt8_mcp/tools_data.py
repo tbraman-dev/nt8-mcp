@@ -139,7 +139,9 @@ def nt_data_export(instrument: str, from_date: str, to_date: str, interval: str 
     or overlap with another data pull. This queues an AddOn job (202) and polls it up to wait_s seconds. The
     result includes path, provenancePath, rows, bytes, firstTime, lastTime and sha256. The endpoint reads with
     LookupPolicies.Repository only: missing local data exports as missing rows, never as a silent provider
-    download. It places no orders and deletes nothing; output file names include the export id and UTC queue timestamp and an
+    download. Day-chunked exports write disjoint calendar-day output windows. Their repository queries look
+    three days ahead so overnight session rows are included exactly once, and backward timestamps fail the
+    export. It places no orders and deletes nothing; output file names include the export id and UTC queue timestamp and an
     existing file is never overwritten."""
     body = {
         "instrument": instrument,

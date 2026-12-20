@@ -12,10 +12,12 @@
   through a `.partial` sibling, include the export id and UTC queue timestamp and are never overwritten. Each completed
   export writes a provenance sidecar with rows, bytes, sha256, first/last bar time, machine and
   versions. Bar times are exactly what NinjaTrader's loaded Bars series returns. No timezone
-  conversion is applied. `tick:1` and `minute:1` are day-chunked to bound memory. Overnight session
-  overlaps are filtered exactly once and a terminal chunk preserves evening rows stamped on the inclusive
-  end date. Wider minute intervals use one padded request so bar boundaries do not change and terminal
-  evening rows are not dropped. Output still stops at the inclusive end date.
+  conversion is applied. `tick:1` and `minute:1` are day-chunked to bound memory. Output windows are
+  disjoint calendar days while each repository query looks three days ahead, because CME evening rows
+  stamped on one day can belong to a later trading session. The strict window clamp keeps those rows
+  exactly once, including evening rows stamped on the inclusive end date, and a backward timestamp fails
+  the export rather than silently writing corrupt data. Wider intervals use one request so bar boundaries
+  do not change.
 
 ### Fixed
 

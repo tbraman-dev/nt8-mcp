@@ -1,9 +1,10 @@
 """Behavioural pins for the export chunk plan in addon/NT8Bridge.DataExport.cs.
 
-The C# methods are pure DateTime logic, so this test extracts their exact source, compiles it with
+The C# chunk method is pure DateTime logic, so this test extracts its exact source, compiles it with
 the framework compiler into a scratch probe, and runs the probe. It never starts NinjaTrader and it
-never touches the live AddOn. The minute regression is behavioural: minute:2 through minute:1440
-must query one calendar day beyond the inclusive end while still filtering output at that end.
+never touches the live AddOn. The pinned shape is the overnight-session rule: output windows are
+disjoint calendar days, while each query looks three days ahead so evening rows stamped on the output
+day can arrive with the later trading session that contains them.
 """
 
 import os
@@ -93,21 +94,8 @@ def _compile_probe():
     source = _read_source()
     chunks = _extract_method(
         source,
-        "private static List<Tuple<DateTime, DateTime, DateTime>> Data_ExportChunks",
+        "private static List<Tuple<DateTime, DateTime, DateTime, DateTime>> Data_ExportChunks",
     )
-    try:
-        current = _extract_method(
-            source,
-            "private static string Data_ExportCurrentDate",
-        )
-    except ValueError:
-        # The chunk regression must still execute behaviourally on a head that predates the
-        # display-date helper. The separate current-date test pins that helper's production use.
-        current = """private static string Data_ExportCurrentDate(Data_ExportJob job, DateTime chunkStart)
-{
-    DateTime shown = chunkStart.Date > job.To.Date ? job.To.Date : chunkStart.Date;
-    return shown.ToString(\"yyyyMMdd\", CultureInfo.InvariantCulture);
-}"""
 
     harness = """using System;
 using System.Collections.Generic;
@@ -115,14 +103,14 @@ using System.Globalization;
 
 public static class ExportChunkProbe
 {
+    private const int Data_ExportSessionLookaheadDays = 3;
+
     private sealed class Data_ExportJob
     {
         public string Kind = "minute";
         public int Value = 1;
         public DateTime From, To;
     }
-
-%s
 
 %s
 
@@ -141,13 +129,13 @@ public static class ExportChunkProbe
         {
             Console.WriteLine("chunk|" + chunk.Item1.ToString("yyyyMMdd", CultureInfo.InvariantCulture)
                 + "|" + chunk.Item2.ToString("yyyyMMdd", CultureInfo.InvariantCulture)
-                + "|" + chunk.Item3.ToString("yyyyMMdd", CultureInfo.InvariantCulture));
+                + "|" + chunk.Item3.ToString("yyyyMMdd", CultureInfo.InvariantCulture)
+                + "|" + chunk.Item4.ToString("yyyyMMdd", CultureInfo.InvariantCulture));
         }
-        Console.WriteLine("current|" + Data_ExportCurrentDate(job, endExclusive));
         return 0;
     }
 }
-""" % (chunks, current)
+""" % chunks
 
     scratch = tempfile.mkdtemp(prefix="nt8-export-chunks-")
     cs = os.path.join(scratch, "ExportChunkProbe.cs")
@@ -167,61 +155,47 @@ def _run_probe(probe, interval: str, from_date: str, to_date: str):
     run = subprocess.run([exe, interval, from_date, to_date],
                          capture_output=True, text=True, timeout=10, cwd=scratch)
     assert run.returncode == 0, run.stdout + run.stderr
-    chunks = []
-    current = None
-    for line in run.stdout.splitlines():
-        parts = line.strip().split("|")
-        if parts[0] == "chunk":
-            chunks.append(tuple(parts[1:]))
-        elif parts[0] == "current":
-            current = parts[1]
-    return chunks, current
+    return [tuple(line.strip().split("|")[1:]) for line in run.stdout.splitlines() if line.startswith("chunk|")]
 
 
-def test_non_daily_minute_intervals_pad_the_terminal_query_but_not_output():
+def test_day_chunked_intervals_use_disjoint_output_and_three_day_query_lookahead():
     probe = _compile_probe()
     if probe is None:
         return
     try:
-        for value in (2, 5, 1440):
-            chunks, _ = _run_probe(probe, "minute:%d" % value, "20260930", "20260930")
-            assert chunks == [("20260930", "20261002", "20261001")], (value, chunks)
+        for interval in ("minute:1", "tick:1"):
+            chunks = _run_probe(probe, interval, "20260930", "20260930")
+            assert chunks == [("20260930", "20261004", "20260930", "20261001")], (interval, chunks)
 
-        chunks, _ = _run_probe(probe, "minute:5", "20260928", "20260930")
-        assert chunks == [("20260928", "20261002", "20261001")], chunks
+        chunks = _run_probe(probe, "minute:1", "20260928", "20260930")
+        assert chunks == [
+            ("20260928", "20261002", "20260928", "20260929"),
+            ("20260929", "20261003", "20260929", "20260930"),
+            ("20260930", "20261004", "20260930", "20261001"),
+        ], chunks
     finally:
         shutil.rmtree(probe[0], ignore_errors=True)
 
 
-def test_day_and_day_chunked_intervals_keep_their_existing_query_shape():
+def test_non_daily_intervals_use_one_exact_output_window_with_a_padded_query():
     probe = _compile_probe()
     if probe is None:
         return
     try:
-        chunks, _ = _run_probe(probe, "day:1", "20260930", "20260930")
-        assert chunks == [("20260930", "20261001", "20261001")], chunks
+        for interval in ("minute:2", "minute:5", "minute:1440", "day:1"):
+            chunks = _run_probe(probe, interval, "20260930", "20260930")
+            assert chunks == [("20260930", "20261004", "20260930", "20261001")], (interval, chunks)
 
-        chunks, _ = _run_probe(probe, "minute:1", "20260930", "20260930")
-        assert chunks == [("20260930", "20261001", "20261001"),
-                          ("20261001", "20261002", "20261001")], chunks
-
-        chunks, _ = _run_probe(probe, "tick:1", "20260930", "20260930")
-        assert chunks == [("20260930", "20261001", "20261001"),
-                          ("20261001", "20261002", "20261001")], chunks
+        chunks = _run_probe(probe, "minute:5", "20260928", "20260930")
+        assert chunks == [("20260928", "20261004", "20260928", "20261001")], chunks
     finally:
         shutil.rmtree(probe[0], ignore_errors=True)
 
 
-def test_export_current_date_is_clamped_to_the_inclusive_end_and_used():
+def test_writer_clamps_disjoint_windows_and_fails_backward_time():
     source = _read_source()
-    assert "job.Current = Data_ExportCurrentDate(job, chunk.Item1);" in source, \
-        "the worker must use the clamped display date, not the raw terminal query start"
-
-    probe = _compile_probe()
-    if probe is None:
-        return
-    try:
-        _, current = _run_probe(probe, "minute:1", "20260930", "20260930")
-        assert current == "20260930", current
-    finally:
-        shutil.rmtree(probe[0], ignore_errors=True)
+    assert "if (t < startInclusive || t >= endExclusive) continue;" in source
+    assert "throw new InvalidDataException(\"NinjaTrader returned bars out of order:" in source
+    assert "output.WriteBars(b, outputStartInclusive, outputEndExclusive)" in source
+    assert "SkippingOverlap" not in source
+    assert "Data_ExportSessionLookaheadDays = 3" in source
